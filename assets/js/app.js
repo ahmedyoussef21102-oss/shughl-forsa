@@ -1,0 +1,937 @@
+/* =========================================================
+   شُغل — النسخة التالتة (v3)
+   راوتر بسيط بالـ hash + 4 صفحات:
+   #/board  لوحة الطلبات (بحث + فلاتر + حفظ + إخفاء)
+   #/job/id تفاصيل الطلب
+   #/profile البروفايل (الاسم، المهارات، المحفوظ)
+   #/login  دخول تجريبي (اسم + إيميل في localStorage)
+
+   الطلبات بتيجي من Supabase عن طريق db.js، ولو مش متصل
+   بتظهر البيانات التجريبية مع ملاحظة «أوفلاين».
+   ========================================================= */
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const fmt = new Intl.NumberFormat('en-US');
+
+/* صيغة الجمع العربي للأعداد الصغيرة: 1 طلب، 2 طلبان، 3-10 طلبات، 11+ طلب */
+const plural = (n, one, two, few, many) => {
+  const k = Math.abs(n) % 100;
+  if (k === 1) return one;
+  if (k === 2) return two;
+  if (k >= 3 && k <= 10) return few;
+  return many;
+};
+
+const esc = (str) =>
+  String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const toEGP = (amount, currency) => amount * (FX_TO_EGP[currency] ?? 1);
+
+const budgetRangeEGP = (job) => ({
+  min: toEGP(job.budget.min, job.budget.currency),
+  max: toEGP(job.budget.max, job.budget.currency),
+});
+
+const band = (key) => BUDGET_BANDS.find((b) => b.key === key) || BUDGET_BANDS[0];
+
+const budgetMatches = (job, bandKey) => {
+  const b = band(bandKey);
+  if (b.key === 'all') return true;
+  const r = budgetRangeEGP(job);
+  return r.min <= b.max && r.max >= b.min;
+};
+
+const catLabel = (key) => (CATEGORIES.find((c) => c.key === key) || {}).label || key;
+
+const postedLabel = (hours) => {
+  if (hours < 1) return 'النهارده';
+  if (hours < 24) return hours === 1 ? 'منذ ساعة' : hours === 2 ? 'منذ ساعتين' : `منذ ${hours} ساعة`;
+  const days = Math.round(hours / 24);
+  return days === 1 ? 'منذ يوم' : days === 2 ? 'منذ يومين' : `منذ ${days} أيام`;
+};
+
+const budgetMain = (job) => {
+  const { min, max, currency } = job.budget;
+  const cur = CURRENCY_LABEL[currency] || currency;
+  return min === max ? `${fmt.format(min)} ${cur}` : `${fmt.format(min)} – ${fmt.format(max)} ${cur}`;
+};
+
+const budgetLabel = (job) => {
+  const { min, max, currency } = job.budget;
+  const cur = CURRENCY_LABEL[currency] || currency;
+  const main = min === max ? `${fmt.format(min)} ${cur}` : `${fmt.format(min)} – ${fmt.format(max)} ${cur}`;
+  if (currency === 'EGP') return main;
+  const lo = Math.round(toEGP(min, currency));
+  const hi = Math.round(toEGP(max, currency));
+  const approx = lo === hi ? `${fmt.format(lo)} ج.م` : `${fmt.format(lo)} – ${fmt.format(hi)} ج.م`;
+  return `${main} <em>≈ ${approx}</em>`;
+};
+
+const sourceClass = (source) => ({ 'خمسات': 'khamsat', 'مستقل': 'mostaql', 'تليجرام': 'telegram' }[source] || 'other');
+
+const jobById = (id) => JOBS.find((j) => j.id === id) || null;
+
+/* الطلب بيفتح على موقعه الأصلي بس لو فيه رابط حقيقي */
+const hasUrl = (job) => /^https?:\/\//i.test(String(job.url || ''));
+
+const detailsOf = (job) => (typeof JOB_DETAILS !== 'undefined' && JOB_DETAILS[job.id]) || job.desc;
+
+/* ---------- حالة اللوحة ---------- */
+
+const state = {
+  q: '',
+  category: 'all',
+  budget: 'all',
+  country: 'all',
+  remote: false,
+  savedOnly: false,
+};
+
+/* ---------- الراوتر ---------- */
+
+function currentRoute() {
+  let raw = location.hash.replace(/^#/, '');
+  try {
+    raw = decodeURIComponent(raw);
+  } catch {
+    /* لو الترميز بايظ نسيبها زي ما هي */
+  }
+  raw = raw || '/board';
+
+  const [path, qs] = raw.split('?');
+  const params = new URLSearchParams(qs || '');
+  const seg = path.split('/').filter(Boolean);
+
+  if (seg[0] === 'job' && seg[1]) return { name: 'job', id: seg[1], params };
+  if (seg[0] === 'profile') return { name: 'profile', params };
+  if (seg[0] === 'login') return { name: 'login', params };
+  return { name: 'board', params };
+}
+
+const go = (path) => {
+  const target = `#${path}`;
+  if (location.hash === target) renderRoute();
+  else location.hash = target;
+};
+
+let urlSync = true;
+
+function boardHash() {
+  const p = new URLSearchParams();
+  if (state.q.trim()) p.set('q', state.q.trim());
+  if (state.category !== 'all') p.set('cat', state.category);
+  if (state.country !== 'all') p.set('country', state.country);
+  if (state.budget !== 'all') p.set('budget', state.budget);
+  if (state.remote) p.set('remote', '1');
+  if (state.savedOnly) p.set('saved', '1');
+  const qs = p.toString();
+  return `/board${qs ? `?${qs}` : ''}`;
+}
+
+/* بنحدّث الرابط من غير ما نعمل دخول جديد في الهيستوري.
+   لو المتصفح رافض (بيفضل يحصل لما تفتح الملف من الديسكتوب بـ file://)
+   بنبطّل مزامنة الرابط، والفلاتر تكمل شغلها عادي. */
+function syncHash() {
+  if (!urlSync) return;
+  const target = `#${boardHash()}`;
+  if (location.hash === target) return;
+  try {
+    history.replaceState(null, '', target);
+  } catch {
+    urlSync = false;
+  }
+}
+
+/* ---------- الهيدر ---------- */
+
+function updateHeader() {
+  const user = Store.user();
+  const savedCount = Store.saved().size;
+  const r = currentRoute();
+
+  $('#saved-count').textContent = fmt.format(savedCount);
+  $('#saved-toggle').setAttribute('aria-pressed', String(state.savedOnly && r.name === 'board'));
+  $('#saved-toggle').classList.toggle('is-on', state.savedOnly && r.name === 'board');
+  $('#saved-toggle').setAttribute('href', state.savedOnly && r.name === 'board' ? '#/board' : '#/board?saved=1');
+
+  const account = $('#account');
+  if (user) {
+    const first = user.name.split(' ')[0];
+    $('#account-name').textContent = first;
+    $('#avatar').textContent = first.slice(0, 1);
+    account.setAttribute('href', '#/profile');
+    account.setAttribute('title', `${user.name} — ${user.email}`);
+    account.classList.add('is-in');
+  } else {
+    $('#account-name').textContent = 'تسجيل الدخول';
+    $('#avatar').textContent = '؟';
+    account.setAttribute('href', '#/login');
+    account.setAttribute('title', 'دخول تجريبي');
+    account.classList.remove('is-in');
+  }
+
+  $$('.nav-link').forEach((el) => {
+    const target = el.dataset.nav;
+    const active = (target === 'board' && r.name === 'board') || (target === 'profile' && r.name === 'profile');
+    if (active) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
+  });
+}
+
+/* ---------- ملاحظة حالة الاتصال بالداتابيز ---------- */
+
+function paintDbNote() {
+  const el = $('#db-note');
+  if (!el) return;
+
+  const info = Db.info();
+  el.hidden = false;
+
+  if (info.state === 'live') {
+    el.className = 'db-note is-live';
+    el.innerHTML = `<span class="db-dot"></span>متصل بالداتابيز · ${fmt.format(info.count)} ${plural(info.count, 'طلب', 'طلبين', 'طلبات', 'طلب')}`;
+    el.title = 'الطلبات بتتقرا من Supabase مباشرة';
+    return;
+  }
+
+  el.className = 'db-note is-offline';
+
+  if (info.state === 'loading') {
+    el.innerHTML = `<span class="db-dot"></span>بيحاول يوصل للداتابيز…`;
+    el.title = 'استنى ثانية';
+    return;
+  }
+
+  el.innerHTML = `<span class="db-dot"></span>أوفلاين · بيعرض البيانات التجريبية`;
+  el.title =
+    info.state === 'demo'
+      ? 'المفتاح في config.js لسه مش متظبط، فبنيظهر البيانات التجريبية'
+      : `مش قادر يوصل للداتابيز. اتأكد إن فيه نت وإن المفتاح متلصق صح.\n(تفاصيل: ${info.error || 'سبب غير معروف'})`;
+}
+
+/* ---------- التوست ---------- */
+
+let toastTimer;
+function toast(message, actionLabel, onAction) {
+  const el = $('#toast');
+  el.innerHTML = `<span>${esc(message)}</span>${actionLabel ? `<button class="toast-action" type="button">${esc(actionLabel)}</button>` : ''}`;
+  el.classList.add('is-visible');
+  if (actionLabel && onAction) {
+    el.querySelector('.toast-action').addEventListener('click', () => {
+      onAction();
+      el.classList.remove('is-visible');
+    });
+  }
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('is-visible'), 5000);
+}
+
+/* ---------- عناصر مشتركة ---------- */
+
+const chip = (group, value, label, active) =>
+  `<button class="chip${active ? ' is-active' : ''}" type="button" data-group="${group}" data-value="${esc(value)}" aria-pressed="${active}">${esc(label)}</button>`;
+
+const saveButton = (job, extraClass = '') => {
+  const on = Store.isSaved(job.id);
+  return `<button class="icon-btn save${on ? ' is-on' : ''} ${extraClass}" type="button" data-action="save" data-id="${job.id}"
+    aria-pressed="${on}" title="${on ? 'شيل من المحفوظ' : 'احفظ الطلب'}" aria-label="حفظ">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
+  </button>`;
+};
+
+const saveWideButton = (job) => {
+  const on = Store.isSaved(job.id);
+  return `<button class="btn btn-ghost save${on ? ' is-on' : ''}" type="button" data-action="save" data-id="${job.id}"
+    aria-pressed="${on}" title="${on ? 'شيل من المحفوظ' : 'احفظ الطلب'}">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
+    <span class="btn-label">${on ? 'محفوظ' : 'احفظ الطلب'}</span>
+  </button>`;
+};
+
+const hideButton = (job) => `
+  <button class="icon-btn hide" type="button" data-action="hide" data-id="${job.id}" title="اخفي الطلب" aria-label="إخفاء">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.2A9.9 9.9 0 0 1 12 6c5 0 9 6 9 6a17 17 0 0 1-2.4 3"/><path d="M6.3 7.9C4.2 9.4 3 12 3 12s4 6 9 6a9 9 0 0 0 3.4-.7"/></svg>
+  </button>`;
+
+/* ---------- صفحة اللوحة ---------- */
+
+function applyParams(params) {
+  const cat = params.get('cat');
+  const country = params.get('country');
+  const budget = params.get('budget');
+  const q = params.get('q');
+
+  state.category = cat && CATEGORIES.some((c) => c.key === cat) ? cat : 'all';
+  state.country = country && COUNTRIES.some((c) => c.key === country) ? country : 'all';
+  state.budget = budget && BUDGET_BANDS.some((b) => b.key === budget) ? budget : 'all';
+  state.q = q || '';
+  state.remote = params.get('remote') === '1';
+  state.savedOnly = params.get('saved') === '1';
+}
+
+function renderBoard(r) {
+  applyParams(r.params);
+
+  $('#view').innerHTML = `
+    <section class="hero">
+      <h1>طلبات فريلانس من خمسات ومستقل وتليجرام، مفلترة على اللي انت شاطر فيه.</h1>
+      <p>الموقع بيجمع الطلبات وبيعرضها في مكان واحد. اضغط على الطلب تشوف تفاصيله، أو «افتح الطلب» وكمّل على الموقع الأصلي.</p>
+    </section>
+
+    <section class="filters" id="filters" aria-label="الفلاتر"></section>
+
+    <div class="results-bar">
+      <div class="results-left">
+        <span id="result-count">…</span>
+        <span class="db-note" id="db-note" hidden></span>
+      </div>
+      <button class="link-btn" type="button" id="reset-hidden" hidden>رجّع الطلبات المخفية (<span id="hidden-count">0</span>)</button>
+    </div>
+
+    <section class="grid" id="grid" aria-live="polite"></section>
+
+    <div class="empty" id="empty" hidden>
+      <div class="empty-icon">🔍</div>
+      <h2>مفيش طلبات مطابقة</h2>
+      <p>جرّب تشيل فلتر أو تغيّر كلمة البحث.</p>
+      <button class="btn btn-ghost" type="button" id="clear-filters">امسح كل الفلاتر</button>
+    </div>
+  `;
+
+  renderFilters();
+  renderGrid();
+  paintDbNote();
+}
+
+function renderFilters() {
+  const groups = [
+    { key: 'category', label: 'المجال', options: CATEGORIES, current: state.category },
+    { key: 'budget', label: 'الميزانية', options: BUDGET_BANDS, current: state.budget },
+    { key: 'country', label: 'الدولة', options: COUNTRIES, current: state.country },
+  ];
+
+  let html = groups
+    .map(
+      (g) => `
+      <div class="filter-group">
+        <span class="filter-label">${g.label}</span>
+        <div class="chips">${g.options.map((o) => chip(g.key, o.key, o.label, g.current === o.key)).join('')}</div>
+      </div>`
+    )
+    .join('');
+
+  html += `
+    <div class="filter-group">
+      <span class="filter-label">نوع العمل</span>
+      <div class="chips">
+        <button class="chip chip-toggle${state.remote ? ' is-active' : ''}" type="button" data-toggle="remote" aria-pressed="${state.remote}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3.5 3 14.5 0 18M12 3c-3 3.5-3 14.5 0 18"/></svg>
+          عن بعد فقط
+        </button>
+      </div>
+    </div>`;
+
+  $('#filters').innerHTML = html;
+}
+
+function cardHTML(job) {
+  return `
+  <article class="card" data-id="${job.id}">
+    <div class="card-top">
+      <span class="source source-${sourceClass(job.source)}">${esc(job.source)}</span>
+      <span class="posted">${postedLabel(job.postedHours)}</span>
+    </div>
+
+    <h3 class="card-title"><a href="#/job/${job.id}">${esc(job.title)}</a></h3>
+    <p class="card-desc">${esc(job.desc)}</p>
+
+    <div class="tags">${job.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+
+    <div class="card-meta">
+      <span class="budget">${budgetLabel(job)}</span>
+      <span class="meta-item">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s7-6.2 7-11a7 7 0 1 0-14 0c0 4.8 7 11 7 11z"/><circle cx="12" cy="10" r="2.6"/></svg>
+        ${esc(COUNTRY_LABEL[job.country])}
+      </span>
+      <span class="meta-item">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8"/></svg>
+        ${job.remote ? 'عن بعد' : 'من المكتب'}
+      </span>
+    </div>
+
+    <div class="card-actions">
+      ${
+        hasUrl(job)
+          ? `<a class="btn btn-primary" href="${esc(job.url)}" target="_blank" rel="noopener noreferrer">
+        افتح الطلب
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5"/><path d="M19 5l-8 8"/><path d="M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4"/></svg>
+      </a>`
+          : `<span class="btn btn-primary is-off" aria-disabled="true" title="الطلب ده لسه من غير رابط أصلي">
+        الرابط لسه مش متاح
+      </span>`
+      }
+      ${saveButton(job)}
+      ${hideButton(job)}
+    </div>
+
+    <a class="card-more" href="#/job/${job.id}">
+      شوف التفاصيل
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+    </a>
+  </article>`;
+}
+
+function visibleJobs() {
+  const q = state.q.trim().toLowerCase();
+  const hidden = Store.hidden();
+  const saved = Store.saved();
+
+  return JOBS.filter((job) => {
+    if (hidden.has(job.id)) return false;
+    if (state.savedOnly && !saved.has(job.id)) return false;
+    if (state.category !== 'all' && job.category !== state.category) return false;
+    if (state.country !== 'all' && job.country !== state.country) return false;
+    if (state.remote && !job.remote) return false;
+    if (!budgetMatches(job, state.budget)) return false;
+
+    if (q) {
+      const haystack = [job.title, job.desc, job.tags.join(' '), job.source, catLabel(job.category), COUNTRY_LABEL[job.country]]
+        .join(' ')
+        .toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  }).sort((a, b) => a.postedHours - b.postedHours);
+}
+
+function renderGrid() {
+  const grid = $('#grid');
+  if (!grid) return;
+
+  const jobs = visibleJobs();
+  const hiddenCount = Store.hidden().size;
+
+  grid.innerHTML = jobs.map(cardHTML).join('');
+  $('#empty').hidden = jobs.length > 0;
+
+  const total = JOBS.length - hiddenCount;
+  const jobWord = plural(jobs.length, 'طلب', 'طلبين', 'طلبات', 'طلب');
+  $('#result-count').innerHTML = jobs.length
+    ? `<strong>${fmt.format(jobs.length)}</strong> ${jobWord}${state.savedOnly ? ' محفوظ' : ''} من ${fmt.format(total)} متاح`
+    : 'مفيش نتايج';
+
+  $('#hidden-count').textContent = fmt.format(hiddenCount);
+  $('#reset-hidden').hidden = hiddenCount === 0;
+
+  $('#saved-count').textContent = fmt.format(Store.saved().size);
+  $('#saved-toggle').classList.toggle('is-on', state.savedOnly);
+  $('#saved-toggle').setAttribute('aria-pressed', String(state.savedOnly));
+  $('#saved-toggle').setAttribute('href', state.savedOnly ? '#/board' : '#/board?saved=1');
+
+  $$('.filter-group .chip').forEach((el) => {
+    const group = el.dataset.group;
+    if (!group) return;
+    const active = state[group] === el.dataset.value;
+    el.classList.toggle('is-active', active);
+    el.setAttribute('aria-pressed', String(active));
+  });
+
+  const remoteBtn = $('[data-toggle="remote"]');
+  if (remoteBtn) {
+    remoteBtn.classList.toggle('is-active', state.remote);
+    remoteBtn.setAttribute('aria-pressed', String(state.remote));
+  }
+}
+
+/* ---------- صفحة تفاصيل الطلب ---------- */
+
+function relatedJobs(job) {
+  const same = JOBS.filter((j) => j.id !== job.id && j.category === job.category);
+  const others = JOBS.filter((j) => j.id !== job.id && j.category !== job.category);
+  return [...same, ...others].slice(0, 3);
+}
+
+function renderJob(r) {
+  const job = jobById(r.id);
+
+  if (!job) {
+    $('#view').innerHTML = `
+      <div class="empty">
+        <div class="empty-icon">🤔</div>
+        <h2>الطلب ده مش موجود</h2>
+        <p>ممكن الرابط قديم أو الطلب اتشال من النسخة التجريبية.</p>
+        <a class="btn btn-ghost" href="#/board">رجوع للوحة الطلبات</a>
+      </div>`;
+    return;
+  }
+
+  const related = relatedJobs(job);
+  const detail = detailsOf(job);
+
+  $('#view').innerHTML = `
+    <a class="back-link" href="#/board">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+      رجوع للطلبات
+    </a>
+
+    <div class="job-layout">
+      <article class="job-main">
+        <div class="job-top">
+          <span class="source source-${sourceClass(job.source)}">${esc(job.source)}</span>
+          <span class="posted">${postedLabel(job.postedHours)}</span>
+        </div>
+
+        <h1 class="job-title">${esc(job.title)}</h1>
+
+        <div class="tags">${job.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join('')}</div>
+
+        <section class="job-section">
+          <h2>وصف الطلب</h2>
+          <p class="job-desc">${esc(job.desc)}</p>
+          ${detail && detail !== job.desc ? `<p class="job-desc">${esc(detail)}</p>` : ''}
+        </section>
+
+        <section class="job-section">
+          <h2>المطلوب تسليمه</h2>
+          <p class="job-desc muted">التسليم والدفع بيتفقوا بينك وبين صاحب الطلب على الموقع الأصلي. شُغل بيعرض الطلب بس، ومش بيتدخل في الاتفاق.</p>
+        </section>
+
+        <div class="notice">
+          ${
+            hasUrl(job)
+              ? `<strong>رابط تجريبي:</strong> الطلب ده بيانات عرض، ورابطه على شكل روابط خمسات / مستقل / تليجرام الحقيقية، فممكن يفتح صفحة مش موجودة.`
+              : `<strong>مفيش رابط أصلي:</strong> الطلب ده بيانات عرض ولسه متربطش برابطه على الموقع الأصلي.`
+          }
+        </div>
+      </article>
+
+      <aside class="job-side">
+        <div class="panel job-box">
+          <div class="job-budget">${budgetLabel(job)}</div>
+          <p class="job-budget-note">الميزانية اللي كتبها صاحب الطلب</p>
+
+          <dl class="facts">
+            <div class="fact"><dt>المصدر</dt><dd>${esc(job.source)}</dd></div>
+            <div class="fact"><dt>الدولة</dt><dd>${esc(COUNTRY_LABEL[job.country])}</dd></div>
+            <div class="fact"><dt>نوع العمل</dt><dd>${job.remote ? 'عن بعد' : 'من المكتب'}</dd></div>
+            <div class="fact"><dt>المجال</dt><dd>${esc(catLabel(job.category))}</dd></div>
+            <div class="fact"><dt>النشر</dt><dd>${postedLabel(job.postedHours)}</dd></div>
+          </dl>
+
+          ${
+            hasUrl(job)
+              ? `<a class="btn btn-primary btn-block" href="${esc(job.url)}" target="_blank" rel="noopener noreferrer">
+            افتح الطلب الأصلي
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5"/><path d="M19 5l-8 8"/><path d="M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4"/></svg>
+          </a>`
+              : `<span class="btn btn-primary btn-block is-off" aria-disabled="true">الرابط لسه مش متاح</span>`
+          }
+
+          <div class="job-actions">
+            ${saveWideButton(job)}
+            <button class="btn btn-ghost hide" type="button" data-action="hide" data-id="${job.id}">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18"/><path d="M10.6 6.2A9.9 9.9 0 0 1 12 6c5 0 9 6 9 6a17 17 0 0 1-2.4 3"/><path d="M6.3 7.9C4.2 9.4 3 12 3 12s4 6 9 6a9 9 0 0 0 3.4-.7"/></svg>
+              <span>اخفي</span>
+            </button>
+          </div>
+          <p class="job-actions-hint">الحفظ والإخفاء بيتخزنوا على جهازك بس.</p>
+        </div>
+      </aside>
+    </div>
+
+    <section class="related">
+      <h2 class="section-title">طلبات شبه ده</h2>
+      <div class="related-grid">
+        ${related
+          .map(
+            (j) => `
+          <a class="related-card" href="#/job/${j.id}">
+            <span class="source source-${sourceClass(j.source)}">${esc(j.source)}</span>
+            <strong>${esc(j.title)}</strong>
+            <span class="related-budget">${budgetMain(j)}</span>
+          </a>`
+          )
+          .join('')}
+      </div>
+    </section>
+  `;
+}
+
+/* ---------- صفحة البروفايل ---------- */
+
+function renderProfile() {
+  const user = Store.user();
+  const name = user ? user.name : 'زائر';
+  const email = user ? user.email : 'مش مسجل دخول';
+  const skills = Store.skills();
+  const savedCount = Store.saved().size;
+
+  $('#view').innerHTML = `
+    <div class="page-head">
+      <h1>البروفايل</h1>
+      <p>اسمك ومهاراتك والطلبات اللي حفظتها.</p>
+    </div>
+
+    <div class="notice notice-inline">
+      <strong>حساب تجريبي:</strong> الاسم والإيميل بيتخزنوا في المتصفح على جهازك بس. مفيش سيرفر، مفيش باسورد، ومفيش تسجيل دخول حقيقي.
+    </div>
+
+    <section class="panel profile-head">
+      <div class="avatar-lg${user ? '' : ' is-guest'}">${esc(name.slice(0, 1))}</div>      <div class="profile-id">
+        <h2>${esc(name)}</h2>
+        <p class="muted">${esc(email)}</p>
+        <div class="profile-stats" id="profile-stats">
+          <span><strong id="stat-saved">${fmt.format(savedCount)}</strong> طلب محفوظ</span>
+          <span><strong id="stat-skills">${fmt.format(skills.length)}</strong> مهارة</span>
+        </div>
+      </div>
+      <div class="profile-cta">
+        ${
+          user
+            ? `<button class="btn btn-ghost" type="button" data-action="signout">تسجيل خروج</button>`
+            : `<a class="btn btn-primary" href="#/login">تسجيل الدخول</a>`
+        }
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>المهارات</h2>
+        <span class="muted small">اضغط × تشيل مهارة، أو اكتب مهارة جديدة وضيفها.</span>
+      </div>
+
+      <div class="skills" id="skills-box">${skillsHTML(skills)}</div>
+
+      <form class="skill-form" id="skill-form">
+        <input class="input" id="skill-input" type="text" placeholder="مثال: Kubernetes، Terraform، تحرير فيديو" maxlength="28" autocomplete="off">
+        <button class="btn btn-ghost" type="submit">ضيف مهارة</button>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>الطلبات المحفوظة</h2>
+        <a class="link-btn" href="#/board">روح للطلبات</a>
+      </div>
+      <div id="saved-list">${savedListHTML()}</div>
+    </section>
+  `;
+}
+
+function skillsHTML(skills) {
+  if (!skills.length) {
+    return `<p class="muted small">مفيش مهارات لسه — ضيف أول مهارة من تحت.</p>`;
+  }
+  return skills
+    .map(
+      (s) => `
+      <span class="skill">
+        ${esc(s)}
+        <button class="skill-x" type="button" data-action="skill-remove" data-skill="${esc(s)}" aria-label="شيل ${esc(s)}">×</button>
+      </span>`
+    )
+    .join('');
+}
+
+function savedListHTML() {
+  const saved = Store.saved();
+  const jobs = JOBS.filter((j) => saved.has(j.id)).sort((a, b) => a.postedHours - b.postedHours);
+
+  if (!jobs.length) {
+    return `<div class="saved-empty">
+      <p>مفيش طلبات محفوظة لسه.</p>
+      <a class="btn btn-ghost" href="#/board">اتفرج على الطلبات واحفظ اللي يعجبك</a>
+    </div>`;
+  }
+
+  return `<ul class="saved-list">
+    ${jobs
+      .map(
+        (j) => `
+      <li class="saved-row">
+        <span class="source source-${sourceClass(j.source)}">${esc(j.source)}</span>
+        <a class="saved-title" href="#/job/${j.id}">${esc(j.title)}</a>
+        <span class="saved-budget">${budgetMain(j)}</span>
+        <span class="saved-country">${esc(COUNTRY_LABEL[j.country])}</span>
+        <a class="saved-open" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer" title="افتح الطلب الأصلي">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5"/><path d="M19 5l-8 8"/><path d="M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4"/></svg>
+        </a>
+        <button class="icon-btn save is-on" type="button" data-action="unsave" data-id="${j.id}" title="شيل من المحفوظ" aria-label="شيل من المحفوظ">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
+        </button>
+      </li>`
+      )
+      .join('')}
+  </ul>`;
+}
+
+function refreshProfileBits() {
+  const skillsBox = $('#skills-box');
+  if (skillsBox) skillsBox.innerHTML = skillsHTML(Store.skills());
+  const list = $('#saved-list');
+  if (list) list.innerHTML = savedListHTML();
+  const statSaved = $('#stat-saved');
+  if (statSaved) statSaved.textContent = fmt.format(Store.saved().size);
+  const statSkills = $('#stat-skills');
+  if (statSkills) statSkills.textContent = fmt.format(Store.skills().length);
+  $('#saved-count').textContent = fmt.format(Store.saved().size);
+}
+
+/* ---------- صفحة الدخول ---------- */
+
+function renderLogin() {
+  const user = Store.user();
+
+  if (user) {
+    $('#view').innerHTML = `
+      <div class="auth-wrap">
+        <div class="panel auth-card">
+          <div class="avatar-lg">${esc(user.name.slice(0, 1))}</div>
+          <h1>انت داخل بالفعل</h1>
+          <p class="muted">${esc(user.name)} — ${esc(user.email)}</p>
+          <div class="auth-actions">
+            <a class="btn btn-primary" href="#/profile">روح للبروفايل</a>
+            <button class="btn btn-ghost" type="button" data-action="signout">تسجيل خروج</button>
+          </div>
+        </div>
+      </div>`;
+    return;
+  }
+
+  $('#view').innerHTML = `
+    <div class="auth-wrap">
+      <form class="panel auth-card" id="login-form" novalidate>
+        <h1>تسجيل الدخول</h1>
+        <p class="muted">اكتب اسمك وإيميلك عشان الطلبات المحفوظة والمهارات تبقى مربوطة بيك.</p>
+
+        <div class="notice notice-inline">
+          <strong>ده حساب تجريبي:</strong> مفيش باسورد ومفيش سيرفر. الاسم والإيميل بيتخزنوا في متصفحك على الجهاز ده بس، وأي حد يفتح الموقع من نفس الجهاز هيلاقيهم.
+        </div>
+
+        <label class="field">
+          <span>الاسم</span>
+          <input class="input" id="login-name" type="text" placeholder="أحمد" autocomplete="name" maxlength="40">
+        </label>
+
+        <label class="field">
+          <span>الإيميل</span>
+          <input class="input" id="login-email" type="email" placeholder="ahmed@example.com" autocomplete="email" dir="ltr" maxlength="80">
+        </label>
+
+        <p class="form-error" id="login-error" hidden></p>
+
+        <button class="btn btn-primary btn-block" type="submit">دخول</button>
+        <p class="auth-hint muted small">مش محتاج حساب عشان تشوف الطلبات — تقدر تحفظ وتستخدم الموقع كضيف، والدخول بس بيربط المحفوظ بيك.</p>
+      </form>
+    </div>`;
+}
+
+/* ---------- راوتر العرض ---------- */
+
+const TITLES = {
+  board: 'شُغل — كل طلبات الفريلانس في مكان واحد',
+  profile: 'البروفايل — شُغل',
+  login: 'تسجيل الدخول — شُغل',
+};
+
+function renderRoute() {
+  const r = currentRoute();
+
+  if (r.name === 'board') {
+    renderBoard(r);
+    $('#search').value = state.q;
+    document.title = TITLES.board;
+  } else if (r.name === 'job') {
+    renderJob(r);
+    const job = jobById(r.id);
+    document.title = job ? `${job.title} — شُغل` : 'الطلب مش موجود — شُغل';
+  } else if (r.name === 'profile') {
+    renderProfile();
+    document.title = TITLES.profile;
+  } else {
+    renderLogin();
+    document.title = TITLES.login;
+  }
+
+  updateHeader();
+  window.scrollTo({ top: 0, behavior: 'auto' });
+}
+
+/* ---------- الأحداث ---------- */
+
+window.addEventListener('hashchange', renderRoute);
+
+$('#search').addEventListener('input', (e) => {
+  const value = e.target.value;
+  if (currentRoute().name !== 'board') return;
+  state.q = value;
+  renderGrid();
+  syncHash();
+});
+
+$('#search-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const q = $('#search').value.trim();
+  go(q ? `/board?q=${encodeURIComponent(q)}` : '/board');
+});
+
+$('#view').addEventListener('click', (e) => {
+  /* فلاتر اللوحة */
+  const toggle = e.target.closest('[data-toggle="remote"]');
+  if (toggle) {
+    state.remote = !state.remote;
+    renderGrid();
+    syncHash();
+    return;
+  }
+
+  const chipEl = e.target.closest('.chip[data-group]');
+  if (chipEl) {
+    state[chipEl.dataset.group] = chipEl.dataset.value;
+    renderGrid();
+    syncHash();
+    return;
+  }
+
+  if (e.target.closest('#reset-hidden')) {
+    Store.clearHidden();
+    renderGrid();
+    toast('رجّعنا كل الطلبات المخفية');
+    return;
+  }
+
+  if (e.target.closest('#clear-filters')) {
+    Object.assign(state, { q: '', category: 'all', budget: 'all', country: 'all', remote: false, savedOnly: false });
+    $('#search').value = '';
+    renderFilters();
+    renderGrid();
+    syncHash();
+    return;
+  }
+
+  /* أزرار الكروت والصفحات */
+  const btn = e.target.closest('[data-action]');
+  if (!btn) return;
+
+  const action = btn.dataset.action;
+
+  if (action === 'save') {
+    const id = btn.dataset.id;
+    const on = Store.toggleSaved(id);
+    btn.classList.toggle('is-on', on);
+    btn.setAttribute('aria-pressed', String(on));
+    btn.title = on ? 'شيل من المحفوظ' : 'احفظ الطلب';
+    const label = btn.querySelector('.btn-label');
+    if (label) label.textContent = on ? 'محفوظ' : 'احفظ الطلب';
+    $('#saved-count').textContent = fmt.format(Store.saved().size);
+    if (state.savedOnly && currentRoute().name === 'board') renderGrid();
+    toast(on ? 'الطلب اتحفظ' : 'شيلنا الطلب من المحفوظ');
+    return;
+  }
+
+  if (action === 'hide') {
+    const id = btn.dataset.id;
+    const job = jobById(id);
+    Store.hide(id);
+    toast(job ? `اتخفي: ${job.title}` : 'الطلب اتخفي', 'تراجع', () => {
+      Store.unhide(id);
+      if (currentRoute().name === 'board') renderGrid();
+      toast('رجّعنا الطلب');
+    });
+    if (currentRoute().name === 'board') renderGrid();
+    else go('/board');
+    return;
+  }
+
+  if (action === 'unsave') {
+    const id = btn.dataset.id;
+    Store.unsave(id);
+    refreshProfileBits();
+    toast('شيلنا الطلب من المحفوظ');
+    return;
+  }
+
+  if (action === 'skill-remove') {
+    Store.removeSkill(btn.dataset.skill);
+    refreshProfileBits();
+    return;
+  }
+
+  if (action === 'signout') {
+    Store.signOut();
+    updateHeader();
+    go('/board');
+    toast('خرجت من الحساب التجريبي');
+    return;
+  }
+});
+
+$('#view').addEventListener('submit', (e) => {
+  if (e.target.id === 'skill-form') {
+    e.preventDefault();
+    const input = $('#skill-input');
+    const value = input.value;
+    if (!value.trim()) return;
+    if (Store.addSkill(value)) {
+      refreshProfileBits();
+      input.value = '';
+      input.focus();
+      toast(`ضفنا: ${value.trim()}`);
+    } else {
+      toast('المهارة دي موجودة بالفعل');
+      input.value = '';
+      input.focus();
+    }
+    return;
+  }
+
+  if (e.target.id === 'login-form') {
+    e.preventDefault();
+    const name = $('#login-name').value.trim();
+    const email = $('#login-email').value.trim();
+    const errorEl = $('#login-error');
+
+    const fail = (msg) => {
+      errorEl.textContent = msg;
+      errorEl.hidden = false;
+    };
+
+    if (name.length < 2) return fail('اكتب اسمك (حرفين على الأقل).');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return fail('اكتب إيميل صحيح، زي ahmed@example.com.');
+
+    errorEl.hidden = true;
+    const account = Store.signIn({ name, email });
+    if (!account) return fail('معرفناش نحفظ الحساب — جرّب تاني.');
+
+    updateHeader();
+    go('/profile');
+    toast(`أهلاً ${account.name.split(' ')[0]} 👋`);
+    return;
+  }
+});
+
+/* ---------- إقلاع ---------- */
+
+$('#today').textContent = new Intl.DateTimeFormat('ar-EG', { day: 'numeric', month: 'long', year: 'numeric' }).format(new Date());
+
+if (!location.hash) {
+  try {
+    history.replaceState(null, '', '#/board');
+  } catch {
+    location.hash = '#/board';
+  }
+}
+
+renderRoute();
+
+/* نجرّب نجيب الطلبات من الداتابيز، ولو نجح بنعيد الرسم بالبيانات الجديدة */
+Db.load().then(() => {
+  if (currentRoute().name === 'board') {
+    renderGrid();
+    paintDbNote();
+  } else {
+    renderRoute();
+  }
+});
