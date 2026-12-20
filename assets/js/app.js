@@ -1,13 +1,15 @@
 /* =========================================================
-   شُغل — النسخة التالتة (v3)
+   شُغل — النسخة الرابعة (v4)
    راوتر بسيط بالـ hash + 4 صفحات:
    #/board  لوحة الطلبات (بحث + فلاتر + حفظ + إخفاء)
    #/job/id تفاصيل الطلب
    #/profile البروفايل (الاسم، المهارات، المحفوظ)
-   #/login  دخول تجريبي (اسم + إيميل في localStorage)
+   #/login  حساب جديد / تسجيل دخول (Supabase Auth)
 
    الطلبات بتيجي من Supabase عن طريق db.js، ولو مش متصل
    بتظهر البيانات التجريبية مع ملاحظة «أوفلاين».
+   الحساب حقيقي: إيميل + باسورد، والاسم من public.profiles،
+   والمحفوظ من public.saved_jobs.
    ========================================================= */
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -89,6 +91,9 @@ const state = {
   savedOnly: false,
 };
 
+let authMode = 'signup'; // signup | signin
+let authBusy = false;
+
 /* ---------- الراوتر ---------- */
 
 function currentRoute() {
@@ -158,7 +163,7 @@ function updateHeader() {
 
   const account = $('#account');
   if (user) {
-    const first = user.name.split(' ')[0];
+    const first = String(user.name || '').split(' ')[0] || 'حسابي';
     $('#account-name').textContent = first;
     $('#avatar').textContent = first.slice(0, 1);
     account.setAttribute('href', '#/profile');
@@ -168,7 +173,7 @@ function updateHeader() {
     $('#account-name').textContent = 'تسجيل الدخول';
     $('#avatar').textContent = '؟';
     account.setAttribute('href', '#/login');
-    account.setAttribute('title', 'دخول تجريبي');
+    account.setAttribute('title', 'تسجيل دخول أو حساب جديد');
     account.classList.remove('is-in');
   }
 
@@ -536,7 +541,9 @@ function renderJob(r) {
               <span>اخفي</span>
             </button>
           </div>
-          <p class="job-actions-hint">الحفظ والإخفاء بيتخزنوا على جهازك بس.</p>
+          <p class="job-actions-hint">${
+            Store.isSignedIn() ? 'المحفوظ بيتخزن على حسابك.' : 'الحفظ والإخفاء بيتخزنوا على جهازك — سجّل دخول عشان يتحفظوا على حسابك.'
+          }</p>
         </div>
       </aside>
     </div>
@@ -563,10 +570,15 @@ function renderJob(r) {
 
 function renderProfile() {
   const user = Store.user();
-  const name = user ? user.name : 'زائر';
-  const email = user ? user.email : 'مش مسجل دخول';
+  const signedIn = Boolean(user);
+  const name = signedIn ? user.name : 'زائر';
+  const email = signedIn ? user.email : 'مش مسجل دخول';
   const skills = Store.skills();
   const savedCount = Store.saved().size;
+
+  const notice = signedIn
+    ? `<strong>حسابك حقيقي:</strong> الاسم والإيميل محفوظين في قاعدة البيانات، والطلبات اللي بتحفظها بتتخزن على حسابك — هتلاقيها على أي جهاز تدخل منه.`
+    : `<strong>انت داخل كضيف:</strong> المحفوظ والمهارات على الجهاز ده بس. اعمل حساب (إيميل + باسورد) عشان يفضلوا معاك على أي جهاز.`;
 
   $('#view').innerHTML = `
     <div class="page-head">
@@ -574,14 +586,13 @@ function renderProfile() {
       <p>اسمك ومهاراتك والطلبات اللي حفظتها.</p>
     </div>
 
-    <div class="notice notice-inline">
-      <strong>حساب تجريبي:</strong> الاسم والإيميل بيتخزنوا في المتصفح على جهازك بس. مفيش سيرفر، مفيش باسورد، ومفيش تسجيل دخول حقيقي.
-    </div>
+    <div class="notice notice-inline">${notice}</div>
 
     <section class="panel profile-head">
-      <div class="avatar-lg${user ? '' : ' is-guest'}">${esc(name.slice(0, 1))}</div>      <div class="profile-id">
+      <div class="avatar-lg${signedIn ? '' : ' is-guest'}">${esc(String(name).slice(0, 1))}</div>
+      <div class="profile-id">
         <h2>${esc(name)}</h2>
-        <p class="muted">${esc(email)}</p>
+        <p class="muted" dir="auto">${esc(email)}</p>
         <div class="profile-stats" id="profile-stats">
           <span><strong id="stat-saved">${fmt.format(savedCount)}</strong> طلب محفوظ</span>
           <span><strong id="stat-skills">${fmt.format(skills.length)}</strong> مهارة</span>
@@ -589,9 +600,9 @@ function renderProfile() {
       </div>
       <div class="profile-cta">
         ${
-          user
+          signedIn
             ? `<button class="btn btn-ghost" type="button" data-action="signout">تسجيل خروج</button>`
-            : `<a class="btn btn-primary" href="#/login">تسجيل الدخول</a>`
+            : `<a class="btn btn-primary" href="#/login">تسجيل الدخول / حساب جديد</a>`
         }
       </div>
     </section>
@@ -605,7 +616,7 @@ function renderProfile() {
       <div class="skills" id="skills-box">${skillsHTML(skills)}</div>
 
       <form class="skill-form" id="skill-form">
-        <input class="input" id="skill-input" type="text" placeholder="مثال: Kubernetes، Terraform، تحرير فيديو" maxlength="28" autocomplete="off">
+        <input class="input" id="skill-input" type="text" placeholder="مثال: Kubernetes، Terraform" maxlength="28" autocomplete="off">
         <button class="btn btn-ghost" type="submit">ضيف مهارة</button>
       </form>
     </section>
@@ -655,9 +666,13 @@ function savedListHTML() {
         <a class="saved-title" href="#/job/${j.id}">${esc(j.title)}</a>
         <span class="saved-budget">${budgetMain(j)}</span>
         <span class="saved-country">${esc(COUNTRY_LABEL[j.country])}</span>
-        <a class="saved-open" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer" title="افتح الطلب الأصلي">
+        ${
+          hasUrl(j)
+            ? `<a class="saved-open" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer" title="افتح الطلب الأصلي">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5"/><path d="M19 5l-8 8"/><path d="M19 14v4a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h4"/></svg>
-        </a>
+        </a>`
+            : `<span class="saved-open is-off" title="الرابط لسه مش متاح"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 5h5v5"/><path d="M19 5l-8 8"/></svg></span>`
+        }
         <button class="icon-btn save is-on" type="button" data-action="unsave" data-id="${j.id}" title="شيل من المحفوظ" aria-label="شيل من المحفوظ">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
         </button>
@@ -679,7 +694,7 @@ function refreshProfileBits() {
   $('#saved-count').textContent = fmt.format(Store.saved().size);
 }
 
-/* ---------- صفحة الدخول ---------- */
+/* ---------- صفحة الدخول / الحساب الجديد ---------- */
 
 function renderLogin() {
   const user = Store.user();
@@ -688,9 +703,9 @@ function renderLogin() {
     $('#view').innerHTML = `
       <div class="auth-wrap">
         <div class="panel auth-card">
-          <div class="avatar-lg">${esc(user.name.slice(0, 1))}</div>
+          <div class="avatar-lg">${esc(String(user.name).slice(0, 1))}</div>
           <h1>انت داخل بالفعل</h1>
-          <p class="muted">${esc(user.name)} — ${esc(user.email)}</p>
+          <p class="muted" dir="auto">${esc(user.name)} — ${esc(user.email)}</p>
           <div class="auth-actions">
             <a class="btn btn-primary" href="#/profile">روح للبروفايل</a>
             <button class="btn btn-ghost" type="button" data-action="signout">تسجيل خروج</button>
@@ -700,32 +715,67 @@ function renderLogin() {
     return;
   }
 
+  const signup = authMode === 'signup';
+
   $('#view').innerHTML = `
     <div class="auth-wrap">
-      <form class="panel auth-card" id="login-form" novalidate>
-        <h1>تسجيل الدخول</h1>
-        <p class="muted">اكتب اسمك وإيميلك عشان الطلبات المحفوظة والمهارات تبقى مربوطة بيك.</p>
-
-        <div class="notice notice-inline">
-          <strong>ده حساب تجريبي:</strong> مفيش باسورد ومفيش سيرفر. الاسم والإيميل بيتخزنوا في متصفحك على الجهاز ده بس، وأي حد يفتح الموقع من نفس الجهاز هيلاقيهم.
+      <div class="panel auth-card">
+        <div class="auth-tabs" role="tablist" aria-label="حساب جديد أو دخول">
+          <button class="auth-tab${signup ? ' is-active' : ''}" type="button" role="tab" aria-selected="${signup}"
+            data-action="auth-mode" data-mode="signup">حساب جديد</button>
+          <button class="auth-tab${signup ? '' : ' is-active'}" type="button" role="tab" aria-selected="${!signup}"
+            data-action="auth-mode" data-mode="signin">تسجيل دخول</button>
         </div>
 
-        <label class="field">
-          <span>الاسم</span>
-          <input class="input" id="login-name" type="text" placeholder="أحمد" autocomplete="name" maxlength="40">
-        </label>
+        <h1>${signup ? 'اعمل حساب' : 'تسجيل الدخول'}</h1>
+        <p class="muted">${signup ? 'إيميل وباسورد، وبيتحفظ معاك على أي جهاز.' : 'ادخل بإيميلك والباسورد.'}</p>
 
-        <label class="field">
-          <span>الإيميل</span>
-          <input class="input" id="login-email" type="email" placeholder="ahmed@example.com" autocomplete="email" dir="ltr" maxlength="80">
-        </label>
+        ${
+          Store.getClient()
+            ? ''
+            : `<div class="notice notice-inline">الحساب محتاج اتصال بالنت — الموقع شغال كضيف دلوقتي. جرّب تاني بعد شوية.</div>`
+        }
 
-        <p class="form-error" id="login-error" hidden></p>
+        <form id="auth-form" novalidate>
+          <label class="field" id="name-field"${signup ? '' : ' hidden'}>
+            <span>الاسم</span>
+            <input class="input" id="auth-name" type="text" placeholder="أحمد" autocomplete="name" maxlength="40">
+          </label>
 
-        <button class="btn btn-primary btn-block" type="submit">دخول</button>
-        <p class="auth-hint muted small">مش محتاج حساب عشان تشوف الطلبات — تقدر تحفظ وتستخدم الموقع كضيف، والدخول بس بيربط المحفوظ بيك.</p>
-      </form>
+          <label class="field">
+            <span>الإيميل</span>
+            <input class="input" id="auth-email" type="email" placeholder="ahmed@example.com" autocomplete="email" dir="ltr" maxlength="80">
+          </label>
+
+          <label class="field">
+            <span>الباسورد</span>
+            <input class="input" id="auth-password" type="password" placeholder="6 حروف أو أرقام على الأقل" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="6">
+          </label>
+
+          <p class="form-error" id="auth-error" hidden></p>
+          <p class="auth-ok" id="auth-ok" hidden></p>
+
+          <button class="btn btn-primary btn-block" id="auth-submit" type="submit"${authBusy ? ' disabled' : ''}>${
+            authBusy ? 'لحظة…' : signup ? 'اعمل الحساب' : 'دخول'
+          }</button>
+        </form>
+
+        <p class="auth-hint muted small">${
+          signup
+            ? 'عندك حساب؟ اضغط «تسجيل دخول» فوق.'
+            : 'لسه معندكش حساب؟ اضغط «حساب جديد» فوق. وتقدر تستخدم الموقع كضيف من غير حساب.'
+        }</p>
+      </div>
     </div>`;
+
+  const emailInput = $('#auth-email');
+  if (emailInput && !authBusy) emailInput.focus();
+}
+
+function showAuthResult(html) {
+  const card = $('.auth-card');
+  if (!card) return;
+  card.innerHTML = html;
 }
 
 /* ---------- راوتر العرض ---------- */
@@ -733,7 +783,7 @@ function renderLogin() {
 const TITLES = {
   board: 'شُغل — كل طلبات الفريلانس في مكان واحد',
   profile: 'البروفايل — شُغل',
-  login: 'تسجيل الدخول — شُغل',
+  login: 'الحساب — شُغل',
 };
 
 function renderRoute() {
@@ -777,7 +827,7 @@ $('#search-form').addEventListener('submit', (e) => {
   go(q ? `/board?q=${encodeURIComponent(q)}` : '/board');
 });
 
-$('#view').addEventListener('click', (e) => {
+$('#view').addEventListener('click', async (e) => {
   /* فلاتر اللوحة */
   const toggle = e.target.closest('[data-toggle="remote"]');
   if (toggle) {
@@ -817,9 +867,19 @@ $('#view').addEventListener('click', (e) => {
 
   const action = btn.dataset.action;
 
+  if (action === 'auth-mode') {
+    authMode = btn.dataset.mode === 'signin' ? 'signin' : 'signup';
+    renderLogin();
+    return;
+  }
+
   if (action === 'save') {
     const id = btn.dataset.id;
-    const on = Store.toggleSaved(id);
+    const job = jobById(id);
+    btn.disabled = true;
+    const res = await Store.toggleSaved(id, job ? job.dbId : null);
+    btn.disabled = false;
+    const on = res.on;
     btn.classList.toggle('is-on', on);
     btn.setAttribute('aria-pressed', String(on));
     btn.title = on ? 'شيل من المحفوظ' : 'احفظ الطلب';
@@ -827,7 +887,8 @@ $('#view').addEventListener('click', (e) => {
     if (label) label.textContent = on ? 'محفوظ' : 'احفظ الطلب';
     $('#saved-count').textContent = fmt.format(Store.saved().size);
     if (state.savedOnly && currentRoute().name === 'board') renderGrid();
-    toast(on ? 'الطلب اتحفظ' : 'شيلنا الطلب من المحفوظ');
+    if (res.mode === 'local' && Store.isSignedIn()) toast('اتحفظ على الجهاز — الطلب ده مش من الداتابيز');
+    else toast(on ? 'الطلب اتحفظ' : 'شيلنا الطلب من المحفوظ');
     return;
   }
 
@@ -847,34 +908,35 @@ $('#view').addEventListener('click', (e) => {
 
   if (action === 'unsave') {
     const id = btn.dataset.id;
-    Store.unsave(id);
+    const job = jobById(id);
+    await Store.unsave(id, job ? job.dbId : null);
     refreshProfileBits();
     toast('شيلنا الطلب من المحفوظ');
     return;
   }
 
   if (action === 'skill-remove') {
-    Store.removeSkill(btn.dataset.skill);
+    await Store.removeSkill(btn.dataset.skill);
     refreshProfileBits();
     return;
   }
 
   if (action === 'signout') {
-    Store.signOut();
+    await Store.signOut();
     updateHeader();
     go('/board');
-    toast('خرجت من الحساب التجريبي');
+    toast('خرجت من الحساب');
     return;
   }
 });
 
-$('#view').addEventListener('submit', (e) => {
+$('#view').addEventListener('submit', async (e) => {
   if (e.target.id === 'skill-form') {
     e.preventDefault();
     const input = $('#skill-input');
     const value = input.value;
     if (!value.trim()) return;
-    if (Store.addSkill(value)) {
+    if (await Store.addSkill(value)) {
       refreshProfileBits();
       input.value = '';
       input.focus();
@@ -887,27 +949,64 @@ $('#view').addEventListener('submit', (e) => {
     return;
   }
 
-  if (e.target.id === 'login-form') {
+  if (e.target.id === 'auth-form') {
     e.preventDefault();
-    const name = $('#login-name').value.trim();
-    const email = $('#login-email').value.trim();
-    const errorEl = $('#login-error');
+    if (authBusy) return;
+
+    const signup = authMode === 'signup';
+    const name = signup ? $('#auth-name').value.trim() : '';
+    const email = $('#auth-email').value.trim();
+    const password = $('#auth-password').value;
+    const errorEl = $('#auth-error');
 
     const fail = (msg) => {
       errorEl.textContent = msg;
       errorEl.hidden = false;
     };
 
-    if (name.length < 2) return fail('اكتب اسمك (حرفين على الأقل).');
+    if (signup && name.length < 2) return fail('اكتب اسمك (حرفين على الأقل).');
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return fail('اكتب إيميل صحيح، زي ahmed@example.com.');
+    if (password.length < 6) return fail('الباسورد لازم 6 حروف أو أرقام على الأقل.');
 
     errorEl.hidden = true;
-    const account = Store.signIn({ name, email });
-    if (!account) return fail('معرفناش نحفظ الحساب — جرّب تاني.');
+    authBusy = true;
+    const submit = $('#auth-submit');
+    const original = submit.textContent;
+    submit.textContent = 'لحظة…';
+    submit.disabled = true;
+
+    const result = signup ? await Store.signUp({ name, email, password }) : await Store.signIn({ email, password });
+
+    authBusy = false;
+    // ممكن الصفحة تكون اتعاد رسمها في النص (تغيير حالة الحساب)
+    if (submit.isConnected) {
+      submit.textContent = original;
+      submit.disabled = false;
+    }
+
+    if (!result.ok) {
+      if (submit.isConnected) fail(result.error || 'حصل خطأ، جرّب تاني.');
+      else toast(result.error || 'حصل خطأ، جرّب تاني.');
+      return;
+    }
+
+    if (result.needsConfirm) {
+      showAuthResult(`
+        <div class="avatar-lg">✉️</div>
+        <h1>بعتنا لك إيميل تأكيد</h1>
+        <p class="muted" dir="auto">افتح إيميل <strong>${esc(result.email || email)}</strong>، اضغط لينك التأكيد، وبعدين ارجع سجّل دخول.</p>
+        <div class="auth-actions">
+          <button class="btn btn-primary" type="button" data-action="auth-mode" data-mode="signin">تمام، سجّل دخول</button>
+          <a class="btn btn-ghost" href="#/board">رجوع للطلبات</a>
+        </div>
+        <p class="auth-hint muted small">لو الإيميل مش في الوارد، بص في Spam.</p>
+      `);
+      return;
+    }
 
     updateHeader();
     go('/profile');
-    toast(`أهلاً ${account.name.split(' ')[0]} 👋`);
+    toast(`أهلاً ${String(Store.user() ? Store.user().name : name).split(' ')[0]} 👋`);
     return;
   }
 });
@@ -926,12 +1025,31 @@ if (!location.hash) {
 
 renderRoute();
 
-/* نجرّب نجيب الطلبات من الداتابيز، ولو نجح بنعيد الرسم بالبيانات الجديدة */
-Db.load().then(() => {
+/* أي تغيير في الحساب (دخول/خروج/تجديد) بيعيد رسم الصفحة */
+Store.onChange(() => {
+  updateHeader();
+  renderRoute();
+});
+
+/* نجرّب نجيب الطلبات من الداتابيز، ونجيب الحساب، وبعدين نعيد الرسم */
+(async () => {
+  await Store.init();
+  updateHeader();
+
+  const info = await Db.load();
+
+  if (Store.isSignedIn()) {
+    await Store.mergeGuestSaved();
+    await Store.reloadSaved();
+  }
+
   if (currentRoute().name === 'board') {
     renderGrid();
     paintDbNote();
+    updateHeader();
   } else {
     renderRoute();
   }
-});
+
+  if (info.state === 'offline') paintDbNote();
+})();

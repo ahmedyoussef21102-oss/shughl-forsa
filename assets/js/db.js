@@ -1,9 +1,10 @@
 /* =========================================================
-   شُغل — طبقة البيانات (v3)
+   شُغل — طبقة البيانات (v4)
    بتجيب الطلبات من جدول public.jobs في Supabase.
    لو المفتاح في config.js لسه مش متظبط، أو الاتصال فشل،
    الموقع بيكمل بالبيانات التجريبية اللي في data.js
    (يعني الصفحة عمرها ما تبقى فاضية أو مكسورة).
+   العميل نفسه جاي من Store (نفس الاتصال اللي بيستخدمه الحساب).
    ========================================================= */
 
 const Db = (() => {
@@ -28,37 +29,13 @@ const Db = (() => {
     'posted_at',
   ].join(', ');
 
-  let client = null;
-
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
 
-  /* المفتاح بيتحسب جاهز لو مش فاضي، طويل بشكل معقول، ومش نص مؤقت */
-  const keyReady = () => {
-    const key = str(typeof SUPABASE_ANON_KEY === 'string' ? SUPABASE_ANON_KEY : '');
-    if (key.length < 30) return false;
-    return !/PASTE|REPLACE|PUT_KEY|هنا/i.test(key);
-  };
-
-  const urlReady = () => /^https?:\/\/[^\s]+$/i.test(str(typeof SUPABASE_URL === 'string' ? SUPABASE_URL : ''));
-
   /* demo = مفيش مفتاح | loading | live = بيانات الداتابيز | offline = فشل الاتصال */
-  const status = { state: keyReady() ? 'loading' : 'demo', count: 0, error: '' };
+  const status = { state: 'loading', count: 0, error: '' };
 
   /* لو النت بطيء أو مقفول، بنستسلم بعد 8 ثواني ونكمل بالبيانات التجريبية */
   const TIMEOUT_MS = 8000;
-
-  const makeClient = () => {
-    if (typeof supabase === 'undefined' || !supabase || typeof supabase.createClient !== 'function') {
-      status.error = 'مكتبة Supabase مش محمّلة';
-      return null;
-    }
-    try {
-      return supabase.createClient(str(SUPABASE_URL).replace(/\/+$/, ''), str(SUPABASE_ANON_KEY));
-    } catch (e) {
-      status.error = String((e && e.message) || e);
-      return null;
-    }
-  };
 
   const hoursSince = (iso) => {
     const t = Date.parse(iso);
@@ -89,6 +66,7 @@ const Db = (() => {
 
     return {
       id: String(row.external_id || row.id),
+      dbId: String(row.id || ''),
       category: str(row.category) || 'web',
       title: str(row.title),
       desc: str(row.description),
@@ -106,31 +84,26 @@ const Db = (() => {
   const apply = (rows) => {
     const jobs = rows.map(mapRow).filter((job) => job.title);
     const details = {};
+    const index = {};
+
     jobs.forEach((job) => {
       details[job.id] = job.long;
+      if (job.dbId) index[job.dbId] = job.id;
     });
 
     JOBS = jobs;
     JOB_DETAILS = details;
+    if (typeof Store !== 'undefined' && Store.setJobIndex) Store.setJobIndex(index);
     status.count = jobs.length;
     return jobs.length;
   };
 
   const load = async () => {
-    if (!keyReady()) {
-      status.state = 'demo';
-      return { ...status };
-    }
+    const client = typeof Store !== 'undefined' && Store.getClient ? Store.getClient() : null;
 
-    if (!urlReady()) {
-      status.state = 'offline';
-      status.error = 'SUPABASE_URL مش مظبوط في config.js';
-      return { ...status };
-    }
-
-    if (!client) client = makeClient();
     if (!client) {
-      status.state = 'offline';
+      status.state = 'demo';
+      status.error = typeof Store !== 'undefined' && Store.error ? Store.error() : '';
       return { ...status };
     }
 
