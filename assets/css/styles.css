@@ -282,6 +282,20 @@ svg {
 
 .card-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 
+.card-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* شارة صغيرة على الطلبات اللي is_demo بتاعتها true — الطلبات الحقيقية من غير شارة */
+.demo-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  color: #F2C14E;
+  background: rgba(242, 193, 78, 0.08);
+  border: 1px dashed rgba(242, 193, 78, 0.45);
+  white-space: nowrap;
+}
+
 .source {
   font-size: 11px;
   font-weight: 700;
