@@ -11,7 +11,7 @@ const Db = (() => {
   const TABLE = 'jobs';
 
   /* الأعمدة اللي الموقع محتاجها بس */
-  const COLUMNS = [
+  const COLUMNS_BASE = [
     'id',
     'external_id',
     'title',
@@ -27,7 +27,29 @@ const Db = (() => {
     'source_url',
     'tags',
     'posted_at',
-  ].join(', ');
+  ];
+
+  const COLUMNS = [...COLUMNS_BASE, 'is_demo'].join(', ');
+  const COLUMNS_NO_DEMO = COLUMNS_BASE.join(', ');
+
+  /* لو سكربت SQL ماتشغّلش لسه، عمود is_demo مش هيكون موجود — بنكمل من غيره
+     بدل ما الموقع كله يقع على البيانات الاحتياطية */
+  const missingDemoColumn = (err) => {
+    const msg = String((err && (err.message || err.details || err.hint)) || err || '');
+    return (err && err.code === '42703') || /is_demo/i.test(msg) || /column .* does not exist/i.test(msg);
+  };
+
+  const selectJobs = (client, columns, controller) => {
+    let query = client
+      .from(TABLE)
+      .select(columns)
+      .eq('is_active', true)
+      .order('posted_at', { ascending: false })
+      .limit(500);
+
+    if (controller && typeof query.abortSignal === 'function') query = query.abortSignal(controller.signal);
+    return query;
+  };
 
   const str = (v) => (typeof v === 'string' ? v.trim() : '');
 
@@ -50,6 +72,9 @@ const Db = (() => {
     if (/REPLACE_WITH|PLACEHOLDER|example\.com/i.test(url)) return '';
     return url;
   };
+
+  /* is_demo بييجي boolean من الداتابيز، وبنقبل كمان النص 'true' والرقم 1 */
+  const truthy = (v) => v === true || v === 1 || v === 'true' || v === '1';
 
   const num = (v) => {
     if (v === null || v === undefined || v === '') return null;
@@ -78,6 +103,7 @@ const Db = (() => {
       source: str(row.source) || 'أخرى',
       url: cleanUrl(row.source_url),
       postedHours: hoursSince(row.posted_at),
+      isDemo: truthy(row.is_demo) || truthy(row.isDemo),
     };
   };
 
@@ -113,16 +139,14 @@ const Db = (() => {
     const timer = controller ? setTimeout(() => controller.abort(), TIMEOUT_MS) : null;
 
     try {
-      let query = client
-        .from(TABLE)
-        .select(COLUMNS)
-        .eq('is_active', true)
-        .order('posted_at', { ascending: false })
-        .limit(500);
+      let res = await selectJobs(client, COLUMNS, controller);
 
-      if (controller && typeof query.abortSignal === 'function') query = query.abortSignal(controller.signal);
+      /* العمود لسه مش موجود في الداتابيز؟ بنجيب الطلبات من غيره */
+      if (res.error && missingDemoColumn(res.error)) {
+        res = await selectJobs(client, COLUMNS_NO_DEMO, controller);
+      }
 
-      const { data, error } = await query;
+      const { data, error } = res;
       if (timer) clearTimeout(timer);
 
       if (error) throw error;

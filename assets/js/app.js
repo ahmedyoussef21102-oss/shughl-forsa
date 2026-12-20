@@ -73,6 +73,9 @@ const budgetLabel = (job) => {
 
 const sourceClass = (source) => ({ 'خمسات': 'khamsat', 'مستقل': 'mostaql', 'تليجرام': 'telegram' }[source] || 'other');
 
+/* شارة «مثال تجريبي» — بتظهر بس على الطلب اللي isDemo بتاعته true */
+const demoBadge = (job) => (job.isDemo ? '<span class="demo-badge">مثال تجريبي</span>' : '');
+
 const jobById = (id) => JOBS.find((j) => j.id === id) || null;
 
 /* الطلب بيفتح على موقعه الأصلي بس لو فيه رابط حقيقي */
@@ -209,7 +212,7 @@ function paintDbNote() {
     return;
   }
 
-  el.innerHTML = `<span class="db-dot"></span>أوفلاين · بيعرض البيانات التجريبية`;
+  el.innerHTML = `<span class="db-dot"></span>أوفلاين`;
   el.title =
     info.state === 'demo'
       ? 'المفتاح في config.js لسه مش متظبط، فبنيظهر البيانات التجريبية'
@@ -345,7 +348,10 @@ function cardHTML(job) {
   return `
   <article class="card" data-id="${job.id}">
     <div class="card-top">
-      <span class="source source-${sourceClass(job.source)}">${esc(job.source)}</span>
+      <div class="card-badges">
+        <span class="source source-${sourceClass(job.source)}">${esc(job.source)}</span>
+        ${demoBadge(job)}
+      </div>
       <span class="posted">${postedLabel(job.postedHours)}</span>
     </div>
 
@@ -484,7 +490,10 @@ function renderJob(r) {
     <div class="job-layout">
       <article class="job-main">
         <div class="job-top">
-          <span class="source source-${sourceClass(job.source)}">${esc(job.source)}</span>
+          <div class="card-badges">
+            <span class="source source-${sourceClass(job.source)}">${esc(job.source)}</span>
+            ${demoBadge(job)}
+          </div>
           <span class="posted">${postedLabel(job.postedHours)}</span>
         </div>
 
@@ -503,13 +512,17 @@ function renderJob(r) {
           <p class="job-desc muted">التسليم والدفع بيتفقوا بينك وبين صاحب الطلب على الموقع الأصلي. شُغل بيعرض الطلب بس، ومش بيتدخل في الاتفاق.</p>
         </section>
 
-        <div class="notice">
-          ${
-            hasUrl(job)
-              ? `<strong>رابط تجريبي:</strong> الطلب ده بيانات عرض، ورابطه على شكل روابط خمسات / مستقل / تليجرام الحقيقية، فممكن يفتح صفحة مش موجودة.`
-              : `<strong>مفيش رابط أصلي:</strong> الطلب ده بيانات عرض ولسه متربطش برابطه على الموقع الأصلي.`
-          }
-        </div>
+        ${
+          job.isDemo
+            ? `<div class="notice">${
+                hasUrl(job)
+                  ? `<strong>مثال تجريبي:</strong> الطلب ده بيانات عرض، ورابطه على شكل روابط خمسات / مستقل / تليجرام الحقيقية، فممكن يفتح صفحة مش موجودة.`
+                  : `<strong>مثال تجريبي:</strong> الطلب ده بيانات عرض ولسه متربطش برابطه على الموقع الأصلي.`
+              }</div>`
+            : hasUrl(job)
+              ? ''
+              : `<div class="notice"><strong>مفيش رابط أصلي:</strong> الطلب ده لسه متربطش برابطه على الموقع الأصلي.</div>`
+        }
       </article>
 
       <aside class="job-side">
@@ -555,7 +568,10 @@ function renderJob(r) {
           .map(
             (j) => `
           <a class="related-card" href="#/job/${j.id}">
-            <span class="source source-${sourceClass(j.source)}">${esc(j.source)}</span>
+            <div class="card-badges">
+              <span class="source source-${sourceClass(j.source)}">${esc(j.source)}</span>
+              ${demoBadge(j)}
+            </div>
             <strong>${esc(j.title)}</strong>
             <span class="related-budget">${budgetMain(j)}</span>
           </a>`
