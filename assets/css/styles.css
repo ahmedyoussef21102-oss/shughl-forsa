@@ -1012,3 +1012,57 @@ svg {
     font-size: 11px;
   }
 }
+
+/* ---------- v4: تبويبات الحساب ---------- */
+
+.auth-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 5px;
+  margin: 0 0 18px;
+  background: var(--surface-3);
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+}
+
+.auth-tab {
+  flex: 1;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.auth-tab:hover { color: var(--text); }
+
+.auth-tab.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.auth-ok {
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(55, 211, 153, 0.10);
+  border: 1px solid rgba(55, 211, 153, 0.30);
+  color: var(--accent);
+  font-size: 12.5px;
+  text-align: right;
+}
+
+.auth-card .auth-actions { margin-top: 4px; }
+
+.saved-open.is-off {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+
+.btn[disabled] { opacity: 0.6; cursor: progress; }
